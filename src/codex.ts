@@ -1,5 +1,14 @@
 import { basename } from "node:path";
-import { readNewlineLines } from "./read-slice.ts";
+import {
+  equalsAscii,
+  findSimpleAsciiStringEnd,
+  intEndPos,
+  matchAscii,
+  parseIsoUtcMs,
+  parseNonNegInt,
+  skipJsonValue,
+} from "./json-bytes.ts";
+import { scanFileLines } from "./read-slice.ts";
 import type { TokenEvent } from "./types.ts";
 
 /**
@@ -96,129 +105,21 @@ interface CodexLine {
 const FALLBACK_MODEL = "unknown";
 
 /**
- * Fork-seed suppression. When Codex spawns a subagent or forks/resumes a
- * thread (CLI ≥0.32; subagent spawns ≥0.107), the child rollout is seeded
- * with a verbatim COPY of the parent's history — including every token_count
- * line — re-stamped with spawn-time timestamps. Counting those re-bills the
- * parent's entire ledger once per fork (measured: 86% of stored gpt-5.6
- * volume fleet-wide was such copies).
- *
- * There is no per-line replay marker upstream. The reliable structural
- * signals (confirmed against openai/codex source) are: the child's
- * session_meta carries `forked_from_id`, and the seed is written in one
- * synchronous burst at file birth — consecutive lines milliseconds apart —
- * while the child's first REAL event trails by at least a model round-trip.
- * So: in a file whose session_meta has forked_from_id, suppress emission
- * until a line's timestamp jumps more than SEED_GAP_MS past the previous
- * line's. Totals bookkeeping still runs during the seed (the child's
- * cumulative ledger continues from the parent's).
- *
- * Seed handling is only needed when parsing from byte 0: the seed is flushed
- * at file creation, so the first read of a new file always contains it whole.
+ * Fork-seed suppression (see docs on SEED_GAP_MS).
  */
 const SEED_GAP_MS = 1500;
 
-/**
- * Byte-0 model look-ahead.
- *
- * Incremental reads carry the model in (see prevModel), but a
- * byte-0 read deliberately starts blind: the file's own first `turn_context`
- * is the truth for a brand-new file, and trusting a stale carried model there
- * would mislabel a session that legitimately switched models.
- *
- * Some rollouts, though, write lines that need a model BEFORE their first
- * turn_context, so those events had nothing to resolve and fell back to
- * FALLBACK_MODEL. The answer is sitting further down the same file, so on a
- * byte-0 read we peek forward for its FIRST turn_context and seed from that.
- *
- * Measured over 1,149 real local rollouts:
- *  - 15 files carry token_count lines (10,176 of them) ahead of their first
- *    turn_context. On THIS machine all 15 are fork-seeded subagent rollouts,
- *    so those lines are the parent's copied ledger and are already dropped by
- *    fork-seed suppression — they were never billed, and the peek does not
- *    resurrect them. Elsewhere the same shape is real usage, and it is that
- *    case the peek is here for.
- *  - 1,118 user-prompt rows across 1,085 of the 1,149 files were labelled
- *    with the fallback and are now labelled correctly: Codex logs the prompt
- *    (`response_item` role=user) BEFORE it opens the turn, so a brand-new
- *    file's first prompt always preceded its first turn_context. Zero-token
- *    rows, so this moves message counts, not dollars.
- *  - No event ever changed from one real model to another, and no event's
- *    id, offset or ledger moved — codex.test.ts re-asserts that invariant
- *    against real local rollouts on every run.
- *
- * The peek is a separate cursor over the same file: it emits nothing,
- * advances no byte offset, and touches neither the fork-seed state machine
- * nor the totals ledger. It runs lazily — only when a billable line actually
- * needs a model we don't have — so the overwhelming majority of rollouts
- * (turn_context first) never pay for it, and it runs at most once per parse.
- *
- * It is also forward-only: it changes the `model` column and nothing else,
- * and messageId is byte-identical before and after. A caller that dedups on
- * messageId and already stored a row keeps that row's old label.
- */
+/** Byte-0 model look-ahead cap (see docs on LOOKAHEAD_MAX_BYTES). */
 const LOOKAHEAD_MAX_BYTES = 32 * 1024 * 1024;
-
-/**
- * Window the peek reads in. A turn_context line is a few hundred bytes, so a
- * record bigger than this window can never be one — the reader reports it as
- * oversize and skips it, which is exactly right here. The main parse pass is
- * unaffected: it reads the same file with the full MAX_READ_BYTES window.
- */
 const LOOKAHEAD_WINDOW_BYTES = 1024 * 1024;
 
-/**
- * Scan from byte 0 for the model on the file's first `turn_context`, giving up
- * after LOOKAHEAD_MAX_BYTES. Returns null when there is none within the cap —
- * including rollouts that predate the field entirely (pre-2025-11), which
- * genuinely have no recoverable model and must keep the fallback. Guessing one
- * for them would be fabrication.
- *
- * The cap is enforced by slicing the file, not by checking offsets as they go
- * by: a single record longer than LOOKAHEAD_WINDOW_BYTES is skipped a window
- * at a time and yields nothing while it is being skipped, so an after-the-fact
- * offset check cannot fire until that record ends. Handing the reader a
- * `file.slice(0, cap)` makes it physically unable to read past the cap; the
- * `newOffset` check below is belt-and-braces.
- *
- * Deepest first `turn_context` across 1,149 real local rollouts is 11,741,324
- * bytes in (rollout-2026-08-13T12-29-33-019ffa74…), so 32 MiB is ~2.9x
- * headroom while staying under the reader's own 64 MiB record ceiling. The 30
- * local rollouts with no turn_context at all are ≤1.04 MB each, so the give-up
- * path costs a short read, not a capped one. Past the cap the parse keeps the
- * fallback for the pre-turn_context prefix — the cap trades a rarer recovery
- * for a bounded read.
- */
-async function lookAheadFirstTurnModel(
-  file: ReturnType<typeof Bun.file>,
-  maxBytes: number = LOOKAHEAD_MAX_BYTES,
-): Promise<string | null> {
-  // Clamp to the real size: a slice longer than the file reports the *slice*
-  // length as its size, which would send the reader chasing empty windows past
-  // EOF.
-  const head = file.slice(0, Math.min(maxBytes, file.size));
-  for await (const part of readNewlineLines(head, 0, LOOKAHEAD_WINDOW_BYTES)) {
-    if (part.newOffset > maxBytes) return null;
-    if (part.kind !== "line") continue;
-    // Cheap prefilter: JSON.parse on every line of a multi-MB head is the
-    // expensive part of this scan, and only a turn_context can answer the
-    // question. A false positive (some other line quoting the string) is
-    // rejected by the type check below.
-    if (!part.text.includes('"turn_context"')) continue;
-    let raw: CodexLine;
-    try {
-      raw = JSON.parse(part.text) as CodexLine;
-    } catch {
-      continue;
-    }
-    if (raw.type !== "turn_context") continue;
-    // Stop at the FIRST turn_context whether or not it names a model: it is
-    // the nearest turn to the events we're labelling, and a later turn may
-    // have switched models. No model there means we don't know.
-    return extractModel(raw);
-  }
-  return null;
-}
+const decoder = new TextDecoder();
+
+const B_TOKEN_COUNT = Buffer.from('"token_count"');
+const B_USER = Buffer.from('"user"');
+const B_TURN_CONTEXT = Buffer.from('"turn_context"');
+const B_SESSION_META = Buffer.from('"session_meta"');
+const B_FORKED_FROM_ID = Buffer.from('"forked_from_id"');
 
 function isString(v: unknown): v is string {
   return typeof v === "string" && v.length > 0;
@@ -230,22 +131,27 @@ function isNum(v: unknown): v is number {
 function extractModel(line: CodexLine): string | null {
   const p = line.payload;
   if (!p) return null;
-  // event_msg/token_count: info may carry model in newer formats
   const info = p.info;
   if (info) {
     if (isString(info.model)) return info.model;
     if (isString(info.model_name)) return info.model_name;
     if (info.metadata && isString(info.metadata.model)) return info.metadata.model;
   }
-  // turn_context: payload.model — this is the canonical place in the
-  // local 0.124+ format. ccusage's data-loader does the same fallback.
   if (isString(p.model)) return p.model;
   if (p.output && isString(p.output.model)) return p.output.model;
   if (p.metadata && isString(p.metadata.model)) return p.metadata.model;
   return null;
 }
 
-function usageNums(u: CodexUsage) {
+interface ParsedUsage {
+  input: number;
+  output: number;
+  cached: number;
+  cacheWrite: number;
+  reasoning: number;
+}
+
+function usageNums(u: CodexUsage): ParsedUsage {
   return {
     input: readNum(u.input_tokens),
     output: readNum(u.output_tokens),
@@ -260,31 +166,695 @@ function readNum(...vals: Array<number | undefined>): number {
   return 0;
 }
 
-/**
- * messageId synthesis:
- *   `${sessionId}:${timestampIso}:${ix}`
- *
- * Codex doesn't ship message IDs, so we need a stable key that's also
- * unique across re-reads of the same file. The event timestamp is high
- * resolution (millisecond ISO), and `ix` disambiguates events that share
- * the exact same timestamp inside this read. Combined with the sessionId
- * (filename), the key is globally unique enough for a caller to dedup on,
- * and it's identical across reads because the timestamp is in the line.
- */
 function buildMessageId(sessionId: string, timestamp: string, ixForTimestamp: number): string {
   return `${sessionId}:${timestamp}:${ixForTimestamp}`;
 }
 
 /**
- * Outside a fork's seed only these lines do anything, so the rest (most of a rollout's bytes) are
- * skipped unparsed. A seed is armed by a `session_meta` line, which carries its own timestamp for
- * the gap check, so nothing skipped before it is needed.
+ * Synchronous scan from byte 0 for the model on the file's first `turn_context`, giving up
+ * after `maxBytes`. Matches `lookAheadFirstTurnModel` semantics identically.
  */
-const mayMatter = (line: string): boolean =>
-  line.includes('"token_count"') ||
-  line.includes('"user"') ||
-  line.includes('"turn_context"') ||
-  line.includes('"session_meta"');
+function lookAheadFirstTurnModelSync(path: string, maxBytes: number = LOOKAHEAD_MAX_BYTES): string | null {
+  if (!(maxBytes > 0)) return null;
+  let found: string | null = null;
+  scanFileLines(
+    path,
+    0,
+    (buf, start, rawEnd) => {
+      let end = rawEnd;
+      if (end > start && buf[end - 1] === 0x0d) end--;
+      if (end - start < 20) return;
+      // Fast O(1) prefix check when canonical Codex timestamp+type layout is present.
+      if (matchAscii(buf, start, end, '{"timestamp":"')) {
+        const tsEnd = findSimpleAsciiStringEnd(buf, start + 13, Math.min(end, start + 64));
+        if (tsEnd !== -1) {
+          let p = tsEnd + 1;
+          if (p < end && buf[p] === 0x2c) p++;
+          if (matchAscii(buf, p, end, '"ordinal":')) {
+            p = skipJsonValue(buf, p + 10, Math.min(end, p + 32));
+            if (p !== -1 && p < end && buf[p] === 0x2c) p++;
+          }
+          if (matchAscii(buf, p, end, '"type":"')) {
+            if (!matchAscii(buf, p + 8, end, 'turn_context"')) return;
+          }
+        }
+      } else {
+        if (buf.subarray(start, end).indexOf(B_TURN_CONTEXT) === -1) return;
+      }
+
+      let raw: CodexLine;
+      try {
+        raw = JSON.parse(decoder.decode(buf.subarray(start, end))) as CodexLine;
+      } catch {
+        return;
+      }
+      if (raw.type !== "turn_context") return;
+      found = extractModel(raw);
+      return false;
+    },
+    LOOKAHEAD_WINDOW_BYTES,
+    maxBytes,
+  );
+  return found;
+}
+
+/**
+ * Parse a compact Codex usage object `{...}` starting at `{`, populating `out`.
+ * Returns the index immediately after `}`, or `-1` to fall back to `JSON.parse`.
+ */
+function parseUsageObject(buf: Buffer, pos: number, end: number, out: ParsedUsage): number {
+  if (pos >= end || buf[pos] !== 0x7b) return -1;
+  out.input = 0;
+  out.output = 0;
+  out.cached = 0;
+  out.cacheWrite = 0;
+  out.reasoning = 0;
+  let hasCachedPrimary = false;
+  let p = pos + 1;
+  if (p < end && buf[p] === 0x7d) return p + 1;
+  while (p < end) {
+    const kEnd = findSimpleAsciiStringEnd(buf, p, end);
+    if (kEnd === -1 || kEnd + 1 >= end || buf[kEnd + 1] !== 0x3a) return -1;
+    const kStart = p + 1;
+    const kLen = kEnd - kStart;
+    const vStart = kEnd + 2;
+
+    if (kLen === 12 && matchAscii(buf, kStart, kEnd, "input_tokens")) {
+      const v = parseNonNegInt(buf, vStart, end);
+      if (v === -1) return -1;
+      out.input = v;
+      p = intEndPos;
+    } else if (kLen === 13 && matchAscii(buf, kStart, kEnd, "output_tokens")) {
+      const v = parseNonNegInt(buf, vStart, end);
+      if (v === -1) return -1;
+      out.output = v;
+      p = intEndPos;
+    } else if (kLen === 19 && matchAscii(buf, kStart, kEnd, "cached_input_tokens")) {
+      const v = parseNonNegInt(buf, vStart, end);
+      if (v === -1) return -1;
+      out.cached = v;
+      hasCachedPrimary = true;
+      p = intEndPos;
+    } else if (kLen === 23 && matchAscii(buf, kStart, kEnd, "cache_read_input_tokens")) {
+      const v = parseNonNegInt(buf, vStart, end);
+      if (v === -1) return -1;
+      if (!hasCachedPrimary) out.cached = v;
+      p = intEndPos;
+    } else if (kLen === 24 && matchAscii(buf, kStart, kEnd, "cache_write_input_tokens")) {
+      const v = parseNonNegInt(buf, vStart, end);
+      if (v === -1) return -1;
+      out.cacheWrite = v;
+      p = intEndPos;
+    } else if (kLen === 23 && matchAscii(buf, kStart, kEnd, "reasoning_output_tokens")) {
+      const v = parseNonNegInt(buf, vStart, end);
+      if (v === -1) return -1;
+      out.reasoning = v;
+      p = intEndPos;
+    } else {
+      p = skipJsonValue(buf, vStart, end);
+      if (p === -1) return -1;
+    }
+    if (p >= end) return -1;
+    const sep = buf[p]!;
+    if (sep === 0x2c) p++;
+    else if (sep === 0x7d) return p + 1;
+    else return -1;
+  }
+  return -1;
+}
+
+const lastScratch: ParsedUsage = { input: 0, output: 0, cached: 0, cacheWrite: 0, reasoning: 0 };
+const totalScratch: ParsedUsage = { input: 0, output: 0, cached: 0, cacheWrite: 0, reasoning: 0 };
+
+interface CodexState {
+  path: string;
+  byteOffset: number;
+  sessionId: string;
+  lookAheadMaxBytes?: number;
+  totals: SessionTotals;
+  events: TokenEvent[];
+  currentModel: string | null;
+  peeked: boolean;
+  lastTs: string;
+  ixForTs: number;
+  replayedSkipped: number;
+  seenCumulative: boolean;
+  seedActive: boolean;
+  prevLineTsMs: number | null;
+}
+
+function resolveModelSync(st: CodexState): string {
+  if (st.currentModel === null && !st.peeked) {
+    st.peeked = true;
+    st.currentModel = lookAheadFirstTurnModelSync(st.path, st.lookAheadMaxBytes);
+  }
+  return st.currentModel ?? FALLBACK_MODEL;
+}
+
+function updateSeedTimestamp(st: CodexState, lineTsMs: number): void {
+  if (
+    st.seedActive &&
+    st.prevLineTsMs !== null &&
+    Number.isFinite(lineTsMs) &&
+    lineTsMs - st.prevLineTsMs > SEED_GAP_MS
+  ) {
+    st.seedActive = false;
+  }
+  if (Number.isFinite(lineTsMs)) st.prevLineTsMs = lineTsMs;
+}
+
+function emitUserEvent(st: CodexState, tsStr: string, tsMs: number): void {
+  if (st.seedActive) return;
+  const timestamp = Number.isFinite(tsMs) ? tsMs : Date.now();
+  if (tsStr === st.lastTs) st.ixForTs += 1;
+  else {
+    st.lastTs = tsStr;
+    st.ixForTs = 0;
+  }
+  st.events.push({
+    source: "codex",
+    sessionId: st.sessionId,
+    agentId: null,
+    messageId: `${st.sessionId}:${tsStr}:user:${st.ixForTs}`,
+    requestId: null,
+    timestamp,
+    model: st.currentModel ?? resolveModelSync(st),
+    messageType: "user",
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheCreationTokens: 0,
+    cacheReadTokens: 0,
+    reasoningTokens: null,
+  });
+}
+
+function emitTokenCount(
+  st: CodexState,
+  last: ParsedUsage | null,
+  cumTotal: ParsedUsage | null,
+  tsStr: string,
+  tsMs: number,
+  eventModel: string | null,
+): void {
+  if (!last && !cumTotal) return;
+  const totals = st.totals;
+
+  if (
+    cumTotal !== null &&
+    st.seenCumulative &&
+    cumTotal.input === totals.inputTokens &&
+    cumTotal.output === totals.outputTokens &&
+    cumTotal.cached === totals.cachedInputTokens &&
+    cumTotal.reasoning === totals.reasoningTokens
+  ) {
+    st.replayedSkipped++;
+    return;
+  }
+  if (cumTotal !== null) st.seenCumulative = true;
+
+  let dInput: number;
+  let dOutput: number;
+  let dCached: number;
+  let dCacheWrite = 0;
+  let dReasoning: number;
+  if (last) {
+    dInput = last.input;
+    dOutput = last.output;
+    dCached = last.cached;
+    dCacheWrite = last.cacheWrite;
+    dReasoning = last.reasoning;
+  } else {
+    dInput = cumTotal!.input - totals.inputTokens;
+    dOutput = cumTotal!.output - totals.outputTokens;
+    dCached = cumTotal!.cached - totals.cachedInputTokens;
+    dCacheWrite = cumTotal!.cacheWrite - totals.cacheWriteInputTokens;
+    dReasoning = cumTotal!.reasoning - totals.reasoningTokens;
+
+    if (dInput < 0 || dOutput < 0 || dCached < 0 || dReasoning < 0) {
+      dInput = cumTotal!.input;
+      dOutput = cumTotal!.output;
+      dCached = cumTotal!.cached;
+      dCacheWrite = cumTotal!.cacheWrite;
+      dReasoning = cumTotal!.reasoning;
+    } else if (dCacheWrite < 0) {
+      dCacheWrite = cumTotal!.cacheWrite;
+    }
+  }
+
+  if (cumTotal) {
+    totals.inputTokens = cumTotal.input;
+    totals.outputTokens = cumTotal.output;
+    totals.cachedInputTokens = cumTotal.cached;
+    totals.cacheWriteInputTokens = cumTotal.cacheWrite;
+    totals.reasoningTokens = cumTotal.reasoning;
+  } else {
+    totals.inputTokens += dInput;
+    totals.outputTokens += dOutput;
+    totals.cachedInputTokens += dCached;
+    totals.cacheWriteInputTokens += dCacheWrite;
+    totals.reasoningTokens += dReasoning;
+  }
+
+  if (st.seedActive) return;
+
+  if (dInput === 0 && dOutput === 0 && dCached === 0 && dCacheWrite === 0 && dReasoning === 0) {
+    return;
+  }
+
+  const timestamp = Number.isFinite(tsMs) ? tsMs : Date.now();
+  if (tsStr === st.lastTs) st.ixForTs += 1;
+  else {
+    st.lastTs = tsStr;
+    st.ixForTs = 0;
+  }
+
+  if (eventModel) st.currentModel = eventModel;
+  const model = st.currentModel ?? resolveModelSync(st);
+
+  const cappedCached = Math.min(dCached, dInput);
+  const cappedWrite = Math.min(dCacheWrite, Math.max(0, dInput - cappedCached));
+  const nonCachedInput = Math.max(0, dInput - cappedCached - cappedWrite);
+
+  st.events.push({
+    source: "codex",
+    sessionId: st.sessionId,
+    agentId: null,
+    messageId: buildMessageId(st.sessionId, tsStr, st.ixForTs),
+    requestId: null,
+    timestamp,
+    model,
+    messageType: "assistant",
+    inputTokens: nonCachedInput,
+    outputTokens: dOutput,
+    cacheCreationTokens: cappedWrite,
+    cacheReadTokens: cappedCached,
+    reasoningTokens: dReasoning,
+  });
+}
+
+/**
+ * Direct-byte parser for canonical `event_msg`/`token_count` lines starting right after
+ * `{"type":"token_count"` inside `payload`. Returns `true` when handled, `false` to fall back.
+ */
+function tryDirectTokenCount(
+  st: CodexState,
+  buf: Buffer,
+  end: number,
+  posAfterType: number,
+  tsS: number,
+  tsE: number,
+  lineTsMs: number,
+): boolean {
+  let pos = posAfterType;
+  let infoNull = false;
+  let hasLast = false;
+  let hasTotal = false;
+  let infoModel: string | null = null;
+  let payloadModel: string | null = null;
+
+  // Walk remaining keys inside `payload:{...}`.
+  while (pos < end) {
+    const b = buf[pos]!;
+    if (b === 0x7d) {
+      pos++;
+      break;
+    }
+    if (b !== 0x2c) return false;
+    pos++;
+    const kEnd = findSimpleAsciiStringEnd(buf, pos, end);
+    if (kEnd === -1 || kEnd + 1 >= end || buf[kEnd + 1] !== 0x3a) return false;
+    const kStart = pos + 1;
+    const kLen = kEnd - kStart;
+    const vStart = kEnd + 2;
+
+    if (kLen === 4 && matchAscii(buf, kStart, kEnd, "info")) {
+      if (matchAscii(buf, vStart, end, "null")) {
+        infoNull = true;
+        pos = vStart + 4;
+      } else if (buf[vStart] === 0x7b) {
+        let ip = vStart + 1;
+        if (ip < end && buf[ip] === 0x7d) {
+          ip++;
+        } else {
+          while (ip < end) {
+            const ikEnd = findSimpleAsciiStringEnd(buf, ip, end);
+            if (ikEnd === -1 || ikEnd + 1 >= end || buf[ikEnd + 1] !== 0x3a) return false;
+            const ikS = ip + 1;
+            const ikLen = ikEnd - ikS;
+            const ivS = ikEnd + 2;
+
+            if (ikLen === 16 && matchAscii(buf, ikS, ikEnd, "last_token_usage")) {
+              if (buf[ivS] === 0x7b) {
+                const after = parseUsageObject(buf, ivS, end, lastScratch);
+                if (after === -1) return false;
+                hasLast = true;
+                ip = after;
+              } else if (matchAscii(buf, ivS, end, "null")) {
+                ip = ivS + 4;
+              } else {
+                return false;
+              }
+            } else if (ikLen === 17 && matchAscii(buf, ikS, ikEnd, "total_token_usage")) {
+              if (buf[ivS] === 0x7b) {
+                const after = parseUsageObject(buf, ivS, end, totalScratch);
+                if (after === -1) return false;
+                hasTotal = true;
+                ip = after;
+              } else if (matchAscii(buf, ivS, end, "null")) {
+                ip = ivS + 4;
+              } else {
+                return false;
+              }
+            } else if (
+              (ikLen === 5 && matchAscii(buf, ikS, ikEnd, "model")) ||
+              (ikLen === 10 && matchAscii(buf, ikS, ikEnd, "model_name"))
+            ) {
+              if (buf[ivS] === 0x22) {
+                const ve = findSimpleAsciiStringEnd(buf, ivS, end);
+                if (ve === -1) return false;
+                if (ve > ivS + 1 && infoModel === null) infoModel = buf.toString("latin1", ivS + 1, ve);
+                ip = ve + 1;
+              } else {
+                ip = skipJsonValue(buf, ivS, end);
+                if (ip === -1) return false;
+              }
+            } else if (ikLen === 8 && matchAscii(buf, ikS, ikEnd, "metadata")) {
+              // Rare: info.metadata.model — fall back to JSON.parse if it's an object.
+              return false;
+            } else {
+              ip = skipJsonValue(buf, ivS, end);
+              if (ip === -1) return false;
+            }
+
+            if (ip >= end) return false;
+            const sep = buf[ip]!;
+            if (sep === 0x2c) ip++;
+            else if (sep === 0x7d) {
+              ip++;
+              break;
+            } else return false;
+          }
+        }
+        pos = ip;
+      } else {
+        return false;
+      }
+    } else if (kLen === 5 && matchAscii(buf, kStart, kEnd, "model")) {
+      if (buf[vStart] === 0x22) {
+        const ve = findSimpleAsciiStringEnd(buf, vStart, end);
+        if (ve === -1) return false;
+        if (ve > vStart + 1) payloadModel = buf.toString("latin1", vStart + 1, ve);
+        pos = ve + 1;
+      } else {
+        pos = skipJsonValue(buf, vStart, end);
+        if (pos === -1) return false;
+      }
+    } else if (
+      (kLen === 6 && matchAscii(buf, kStart, kEnd, "output")) ||
+      (kLen === 8 && matchAscii(buf, kStart, kEnd, "metadata"))
+    ) {
+      return false;
+    } else {
+      pos = skipJsonValue(buf, vStart, end);
+      if (pos === -1) return false;
+    }
+  }
+
+  // Finish any remaining top-level keys (e.g. `metadata`) and confirm exact closing `}` at `end`.
+  while (pos < end) {
+    const b = buf[pos]!;
+    if (b === 0x7d) {
+      pos++;
+      break;
+    }
+    if (b !== 0x2c) return false;
+    pos++;
+    const kEnd = findSimpleAsciiStringEnd(buf, pos, end);
+    if (kEnd === -1 || kEnd + 1 >= end || buf[kEnd + 1] !== 0x3a) return false;
+    pos = skipJsonValue(buf, kEnd + 2, end);
+    if (pos === -1) return false;
+  }
+  if (pos !== end) return false;
+
+  // Commit timestamp & token_count now that strict syntax succeeded.
+  updateSeedTimestamp(st, lineTsMs);
+  if (infoNull || (!hasLast && !hasTotal)) return true;
+
+  // Avoid allocating `tsStr` unless this line actually emits an event (skips replayed & seeded lines!).
+  const tsStr =
+    tsE > tsS
+      ? equalsAscii(buf, tsS, tsE, st.lastTs)
+        ? st.lastTs
+        : buf.toString("latin1", tsS, tsE)
+      : new Date().toISOString();
+
+  emitTokenCount(
+    st,
+    hasLast ? lastScratch : null,
+    hasTotal ? totalScratch : null,
+    tsStr,
+    lineTsMs,
+    infoModel ?? payloadModel,
+  );
+  return true;
+}
+
+/** General `JSON.parse` fallback for non-canonical lines, turn_context, session_meta with fork, and tests. */
+function parseCodexLineFallback(st: CodexState, buf: Buffer, start: number, end: number): void {
+  const line = buf.subarray(start, end);
+  if (
+    !st.seedActive &&
+    line.indexOf(B_TOKEN_COUNT) === -1 &&
+    line.indexOf(B_USER) === -1 &&
+    line.indexOf(B_TURN_CONTEXT) === -1 &&
+    line.indexOf(B_SESSION_META) === -1
+  ) {
+    return;
+  }
+
+  let raw: CodexLine;
+  try {
+    raw = JSON.parse(decoder.decode(line)) as CodexLine;
+  } catch {
+    return;
+  }
+
+  const lineTsMs = isString(raw.timestamp) ? Date.parse(raw.timestamp) : Number.NaN;
+  updateSeedTimestamp(st, lineTsMs);
+
+  if (st.byteOffset === 0 && raw.type === "session_meta" && isString(raw.payload?.forked_from_id)) {
+    st.seedActive = true;
+    return;
+  }
+
+  if (raw.type === "turn_context") {
+    const m = extractModel(raw);
+    if (m) st.currentModel = m;
+    return;
+  }
+
+  if (raw.type === "response_item" && raw.payload?.role === "user") {
+    const tsStr = isString(raw.timestamp) ? raw.timestamp : new Date().toISOString();
+    const tsMs = Date.parse(tsStr);
+    emitUserEvent(st, tsStr, tsMs);
+    return;
+  }
+
+  if (raw.type !== "event_msg") return;
+  const payload = raw.payload;
+  if (payload?.type !== "token_count") return;
+  const info = payload.info;
+  if (!info) return;
+
+  const last = info.last_token_usage ? usageNums(info.last_token_usage) : null;
+  const cumTotal = info.total_token_usage ? usageNums(info.total_token_usage) : null;
+  if (!last && !cumTotal) return;
+
+  const tsStr = isString(raw.timestamp) ? raw.timestamp : new Date().toISOString();
+  const tsMs = Date.parse(tsStr);
+  emitTokenCount(st, last, cumTotal, tsStr, tsMs, extractModel(raw));
+}
+
+function processCodexLine(st: CodexState, buf: Buffer, start: number, rawEnd: number): void {
+  let end = rawEnd;
+  if (end > start && buf[end - 1] === 0x0d) end--;
+  if (end - start < 20 || buf[start] !== 0x7b || buf[end - 1] !== 0x7d) return;
+
+  // Canonical Codex prefix: `{"timestamp":"...",("ordinal":N,)?"type":"<TYPE>","payload":{`
+  if (matchAscii(buf, start, end, '{"timestamp":"')) {
+    const tsS = start + 14;
+    const tsE = findSimpleAsciiStringEnd(buf, start + 13, Math.min(end, start + 64));
+    if (tsE !== -1) {
+      let pos = tsE + 1;
+      if (pos < end && buf[pos] === 0x2c) {
+        pos++;
+        // Optional `"ordinal":<number>,`
+        if (matchAscii(buf, pos, end, '"ordinal":')) {
+          pos = skipJsonValue(buf, pos + 10, Math.min(end, pos + 32));
+          if (pos === -1 || pos >= end || buf[pos] !== 0x2c) {
+            parseCodexLineFallback(st, buf, start, end);
+            return;
+          }
+          pos++;
+        }
+
+        if (matchAscii(buf, pos, end, '"type":"')) {
+          const typeS = pos + 8;
+          const typeE = findSimpleAsciiStringEnd(buf, pos + 7, Math.min(end, pos + 80));
+          if (typeE !== -1) {
+            const typeLen = typeE - typeS;
+            const afterType = typeE + 1;
+
+            // Only compute `lineTsMs` when needed (either seedActive or a relevant line type!).
+            // Wait: if `!st.seedActive`, we STILL need `prevLineTsMs` ONLY if a future `session_meta`
+            // arms `seedActive` — and `session_meta` sets `prevLineTsMs` from its own timestamp!
+            // So outside `seedActive`, skipped lines do NOT even need `parseIsoUtcMs`!!
+
+            if (typeLen === 9 && matchAscii(buf, typeS, typeE, "event_msg")) {
+              if (matchAscii(buf, afterType, end, ',"payload":{"type":"')) {
+                const ptS = afterType + 20;
+                if (matchAscii(buf, ptS, end, 'token_count"')) {
+                  const parsed = parseIsoUtcMs(buf, tsS, tsE);
+                  const lineTsMs = Number.isFinite(parsed)
+                    ? parsed
+                    : Date.parse(buf.toString("latin1", tsS, tsE));
+                  if (tryDirectTokenCount(st, buf, end, ptS + 12, tsS, tsE, lineTsMs)) return;
+                  parseCodexLineFallback(st, buf, start, end);
+                  return;
+                }
+                // Any other `event_msg` payload.type (item_completed, task_started, etc.): O(1) skip!
+                const ptE = findSimpleAsciiStringEnd(buf, ptS - 1, Math.min(end, ptS + 64));
+                if (ptE !== -1) {
+                  if (st.seedActive) {
+                    const parsed = parseIsoUtcMs(buf, tsS, tsE);
+                    updateSeedTimestamp(
+                      st,
+                      Number.isFinite(parsed) ? parsed : Date.parse(buf.toString("latin1", tsS, tsE)),
+                    );
+                  }
+                  return;
+                }
+              }
+            } else if (typeLen === 13 && matchAscii(buf, typeS, typeE, "response_item")) {
+              if (matchAscii(buf, afterType, end, ',"payload":{"type":"')) {
+                const ptS = afterType + 20;
+                const ptE = findSimpleAsciiStringEnd(buf, ptS - 1, Math.min(end, ptS + 64));
+                if (ptE !== -1) {
+                  const ptLen = ptE - ptS;
+                  if (ptLen === 7 && matchAscii(buf, ptS, ptE, "message")) {
+                    // Walk optional keys (`id`, `status`, `phase`, ...) before `role` inside `payload`.
+                    let mp = ptE + 1;
+                    const mLim = Math.min(end, ptE + 240);
+                    let roleS = -1;
+                    let roleE = -1;
+                    while (mp < mLim && buf[mp] === 0x2c) {
+                      mp++;
+                      const ke = findSimpleAsciiStringEnd(buf, mp, mLim);
+                      if (ke === -1 || ke + 1 >= mLim || buf[ke + 1] !== 0x3a) break;
+                      const ks = mp + 1;
+                      const kl = ke - ks;
+                      const vs = ke + 2;
+                      if (kl === 4 && matchAscii(buf, ks, ke, "role")) {
+                        if (buf[vs] === 0x22) {
+                          const ve = findSimpleAsciiStringEnd(buf, vs, mLim);
+                          if (ve !== -1) {
+                            roleS = vs + 1;
+                            roleE = ve;
+                          }
+                        }
+                        break;
+                      }
+                      if (kl === 7 && matchAscii(buf, ks, ke, "content")) break;
+                      mp = skipJsonValue(buf, vs, mLim);
+                      if (mp === -1) break;
+                    }
+                    if (roleS !== -1) {
+                      if (roleE - roleS === 4 && matchAscii(buf, roleS, roleE, "user")) {
+                        const parsed = parseIsoUtcMs(buf, tsS, tsE);
+                        const lineTsMs = Number.isFinite(parsed)
+                          ? parsed
+                          : Date.parse(buf.toString("latin1", tsS, tsE));
+                        updateSeedTimestamp(st, lineTsMs);
+                        const tsStr =
+                          tsE > tsS
+                            ? equalsAscii(buf, tsS, tsE, st.lastTs)
+                              ? st.lastTs
+                              : buf.toString("latin1", tsS, tsE)
+                            : new Date().toISOString();
+                        emitUserEvent(st, tsStr, lineTsMs);
+                        return;
+                      }
+                      // role is assistant / developer / system: O(1) skip!
+                      if (st.seedActive) {
+                        const parsed = parseIsoUtcMs(buf, tsS, tsE);
+                        updateSeedTimestamp(
+                          st,
+                          Number.isFinite(parsed) ? parsed : Date.parse(buf.toString("latin1", tsS, tsE)),
+                        );
+                      }
+                      return;
+                    }
+                  } else if (
+                    // Non-message response_item types in Codex never carry `payload.role`.
+                    (ptLen === 23 && matchAscii(buf, ptS, ptE, "custom_tool_call_output")) ||
+                    (ptLen === 16 && matchAscii(buf, ptS, ptE, "custom_tool_call")) ||
+                    (ptLen === 9 && matchAscii(buf, ptS, ptE, "reasoning")) ||
+                    (ptLen === 20 && matchAscii(buf, ptS, ptE, "function_call_output")) ||
+                    (ptLen === 13 && matchAscii(buf, ptS, ptE, "function_call")) ||
+                    (ptLen === 16 && matchAscii(buf, ptS, ptE, "additional_tools")) ||
+                    (ptLen === 13 && matchAscii(buf, ptS, ptE, "agent_message")) ||
+                    (ptLen === 15 && matchAscii(buf, ptS, ptE, "web_search_call")) ||
+                    (ptLen === 16 && matchAscii(buf, ptS, ptE, "local_shell_call"))
+                  ) {
+                    if (st.seedActive) {
+                      const parsed = parseIsoUtcMs(buf, tsS, tsE);
+                      updateSeedTimestamp(
+                        st,
+                        Number.isFinite(parsed) ? parsed : Date.parse(buf.toString("latin1", tsS, tsE)),
+                      );
+                    }
+                    return;
+                  }
+                }
+              }
+            } else if (typeLen === 12 && matchAscii(buf, typeS, typeE, "turn_context")) {
+              parseCodexLineFallback(st, buf, start, end);
+              return;
+            } else if (typeLen === 12 && matchAscii(buf, typeS, typeE, "session_meta")) {
+              if (st.byteOffset === 0) {
+                // Only `JSON.parse` the (often large) `session_meta` when `forked_from_id` is present.
+                if (buf.subarray(start, end).indexOf(B_FORKED_FROM_ID) !== -1) {
+                  parseCodexLineFallback(st, buf, start, end);
+                  return;
+                }
+              }
+              if (st.seedActive) {
+                const parsed = parseIsoUtcMs(buf, tsS, tsE);
+                updateSeedTimestamp(
+                  st,
+                  Number.isFinite(parsed) ? parsed : Date.parse(buf.toString("latin1", tsS, tsE)),
+                );
+              }
+              return;
+            } else {
+              // Any other top-level type (`token_usage_record`, `world_state`, `compacted`, etc.): O(1) skip!
+              if (st.seedActive) {
+                const parsed = parseIsoUtcMs(buf, tsS, tsE);
+                updateSeedTimestamp(
+                  st,
+                  Number.isFinite(parsed) ? parsed : Date.parse(buf.toString("latin1", tsS, tsE)),
+                );
+              }
+              return;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  parseCodexLineFallback(st, buf, start, end);
+}
 
 export async function parseCodexFile(opts: ParseCodexOptions): Promise<ParseCodexResult> {
   const { path, byteOffset, prevSessionTotals, prevModel, lookAheadMaxBytes } = opts;
@@ -292,15 +862,7 @@ export async function parseCodexFile(opts: ParseCodexOptions): Promise<ParseCode
   const sessionId = basename(path, ".jsonl");
   const totals: SessionTotals =
     prevSessionTotals && prevSessionTotals.sessionId === sessionId
-      ? // A state saved before cacheWriteInputTokens existed lacks it; a
-        // missing cumulative is 0, never undefined (which would poison every
-        // delta downstream with NaN). Measuring the first post-upgrade delta
-        // from 0 rather than adopting the first observed cumulative is the
-        // deliberate choice: the clamps below bound the error to one event's
-        // input, and carrying an "unknown yet" sentinel through a persisted
-        // state file is a worse trade for a field that is 0 in every rollout
-        // seen to date.
-        {
+      ? {
           ...prevSessionTotals,
           cacheWriteInputTokens: prevSessionTotals.cacheWriteInputTokens ?? 0,
         }
@@ -313,294 +875,39 @@ export async function parseCodexFile(opts: ParseCodexOptions): Promise<ParseCode
           reasoningTokens: 0,
         };
 
-  const file = Bun.file(path);
-  const totalSize = file.size;
-  if (byteOffset >= totalSize) {
-    // Nothing new to read — echo the model back so a no-op read doesn't
-    // drop it and re-blind the next real read.
+  const st: CodexState = {
+    path,
+    byteOffset,
+    sessionId,
+    lookAheadMaxBytes,
+    totals,
+    events: [],
+    currentModel: byteOffset > 0 ? (prevModel ?? null) : null,
+    peeked: byteOffset > 0,
+    lastTs: "",
+    ixForTs: 0,
+    replayedSkipped: 0,
+    seenCumulative: prevSessionTotals?.sessionId === sessionId,
+    seedActive: false,
+    prevLineTsMs: null,
+  };
+
+  const scan = scanFileLines(path, byteOffset, (buf, start, end) => processCodexLine(st, buf, start, end));
+  if (scan.eofAtStart) {
     return {
       events: [],
-      newOffset: totalSize,
+      newOffset: scan.newOffset,
       sessionTotals: totals,
       ...(prevModel !== undefined ? { lastModel: prevModel } : {}),
     };
   }
 
-  const events: TokenEvent[] = [];
-  // Advance only past fully-terminated lines; a partial trailing line keeps
-  // the offset put so the next read re-consumes it once it's complete.
-  let newOffset = byteOffset;
-
-  // Seeded from the previous read so a window that opens mid-turn (no
-  // turn_context inside it) still knows what is running. Only a byte-0 read
-  // starts blind, and a byte-0 read sees the file's own first turn_context.
-  let currentModel: string | null = byteOffset > 0 ? (prevModel ?? null) : null;
-  // Byte-0 look-ahead (see LOOKAHEAD_MAX_BYTES): resolved lazily and at most
-  // once, only when a billable line needs a model this read hasn't seen yet.
-  // An incremental read never peeks — it has prevModel, and its window
-  // legitimately starts mid-file.
-  let peeked = byteOffset > 0;
-  const resolveModel = async (): Promise<string> => {
-    if (currentModel === null && !peeked) {
-      peeked = true;
-      currentModel = await lookAheadFirstTurnModel(file, lookAheadMaxBytes);
-    }
-    return currentModel ?? FALLBACK_MODEL;
-  };
-  // Track how many events share an identical timestamp so messageIds stay unique.
-  let lastTs = "";
-  let ixForTs = 0;
-  let oversizeSkipped = 0;
-  // Replayed token_count records dropped this read (see the flat-cumulative
-  // guard below). Surfaced so the caller can see how noisy a CLI version is.
-  let replayedSkipped = 0;
-  // Only compare against `totals` once this read (or a previous one) has
-  // established a cumulative baseline: a fresh session legitimately starts
-  // at zero, and the first record must never be mistaken for a replay.
-  let seenCumulative = prevSessionTotals?.sessionId === sessionId;
-  // Fork-seed suppression (see SEED_GAP_MS doc). Armed by a session_meta
-  // carrying forked_from_id; disarmed by the first inter-line timestamp gap.
-  let seedActive = false;
-  let prevLineTsMs: number | null = null;
-
-  // Read line-by-line in capped windows so an oversized file never lands as
-  // one string and we never build a giant per-chunk line array.
-  for await (const part of readNewlineLines(file, byteOffset)) {
-    newOffset = part.newOffset;
-    if (part.kind === "oversize") {
-      oversizeSkipped++;
-      continue;
-    }
-    if (part.kind !== "line") continue;
-    const line = part.text;
-    if (!seedActive && !mayMatter(line)) continue;
-
-    let raw: CodexLine;
-    try {
-      raw = JSON.parse(line) as CodexLine;
-    } catch {
-      continue;
-    }
-
-    // Seed-burst tracking: a real event after the seed arrives at least a
-    // model round-trip later; seed lines are written milliseconds apart.
-    const lineTsMs = isString(raw.timestamp) ? Date.parse(raw.timestamp) : NaN;
-    if (
-      seedActive &&
-      prevLineTsMs !== null &&
-      Number.isFinite(lineTsMs) &&
-      lineTsMs - prevLineTsMs > SEED_GAP_MS
-    ) {
-      seedActive = false;
-    }
-    if (Number.isFinite(lineTsMs)) prevLineTsMs = lineTsMs;
-
-    if (byteOffset === 0 && raw.type === "session_meta" && isString(raw.payload?.forked_from_id)) {
-      seedActive = true;
-      continue;
-    }
-
-    // Track most-recent model from turn_context lines.
-    if (raw.type === "turn_context") {
-      const m = extractModel(raw);
-      if (m) currentModel = m;
-      continue;
-    }
-
-    // Codex logs user prompts as `response_item` lines with role="user".
-    // Emit a zero-token user event per occurrence so callers can compute
-    // user-vs-assistant message counts. The messageId is synthesized the
-    // same way as token-count events but tagged with `:user:` so it can
-    // never collide with an assistant-event id at the same timestamp.
-    if (raw.type === "response_item" && raw.payload?.role === "user") {
-      if (seedActive) continue; // copied prompt from the parent's history
-      const tsStr = isString(raw.timestamp) ? raw.timestamp : new Date().toISOString();
-      const tsMs = Date.parse(tsStr);
-      const timestamp = Number.isFinite(tsMs) ? tsMs : Date.now();
-      if (tsStr === lastTs) ixForTs += 1;
-      else {
-        lastTs = tsStr;
-        ixForTs = 0;
-      }
-      events.push({
-        source: "codex",
-        sessionId,
-        agentId: null,
-        messageId: `${sessionId}:${tsStr}:user:${ixForTs}`,
-        requestId: null,
-        timestamp,
-        model: currentModel ?? (await resolveModel()),
-        messageType: "user",
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheCreationTokens: 0,
-        cacheReadTokens: 0,
-        reasoningTokens: null,
-      });
-      continue;
-    }
-
-    if (raw.type !== "event_msg") continue;
-    const payload = raw.payload;
-    if (payload?.type !== "token_count") continue;
-    const info = payload.info;
-    if (!info) continue;
-
-    const last = info.last_token_usage;
-    const cumTotal = info.total_token_usage ? usageNums(info.total_token_usage) : null;
-    if (!last && !cumTotal) continue;
-
-    // REPLAYED RECORD. `total_token_usage` is monotonically cumulative, so a
-    // real API call ALWAYS advances it — it cannot bill zero input. Codex
-    // nonetheless logs the same request twice in some versions, seconds
-    // apart, with a byte-identical `last_token_usage` AND an unmoved total.
-    // Because `last` is used directly as the per-turn delta (see below), the
-    // replay bills its full input a second time.
-    //
-    // Measured over 1,149 local rollouts: 5,051 of 56,822 token_count events
-    // (8.89%) are replays carrying 439,435,954 input tokens — a 6.64%
-    // over-count. Strongly version-dependent: near-total on 0.63.0/0.98.0,
-    // ~74% on 0.110.0, under 4% on 0.145.0+.
-    //
-    // A flat cumulative is the reliable signal, and it is strictly safer
-    // than comparing `last`: the 248 flat records whose `last` DIFFERED all
-    // carried zero tokens, so nothing billable is ever dropped by this test.
-    // It also survives a read boundary for free, because `totals` is
-    // persisted across reads in FileState.lastSessionTotals — a replay split
-    // across two reads is still caught.
-    if (
-      cumTotal !== null &&
-      seenCumulative &&
-      cumTotal.input === totals.inputTokens &&
-      cumTotal.output === totals.outputTokens &&
-      cumTotal.cached === totals.cachedInputTokens &&
-      cumTotal.reasoning === totals.reasoningTokens
-    ) {
-      replayedSkipped++;
-      continue;
-    }
-    if (cumTotal !== null) seenCumulative = true;
-
-    // `last_token_usage` is the PER-TURN usage — exactly what this event
-    // should emit, no delta bookkeeping needed. `total_token_usage` is the
-    // session-cumulative counterpart (verified against real rollouts: each
-    // total delta equals that event's last). Treating `last` as cumulative
-    // swallowed ~half of all input/cache tokens, so it is used directly and
-    // the delta path below only serves total-only formats.
-    let dInput: number;
-    let dOutput: number;
-    let dCached: number;
-    let dCacheWrite = 0;
-    let dReasoning: number;
-    if (last) {
-      ({
-        input: dInput,
-        output: dOutput,
-        cached: dCached,
-        cacheWrite: dCacheWrite,
-        reasoning: dReasoning,
-      } = usageNums(last));
-    } else {
-      dInput = cumTotal!.input - totals.inputTokens;
-      dOutput = cumTotal!.output - totals.outputTokens;
-      dCached = cumTotal!.cached - totals.cachedInputTokens;
-      dCacheWrite = cumTotal!.cacheWrite - totals.cacheWriteInputTokens;
-      dReasoning = cumTotal!.reasoning - totals.reasoningTokens;
-
-      // Reset detection: if any cumulative bucket regressed, treat current
-      // numbers as a fresh baseline (new sub-session, log rotation, etc.).
-      if (dInput < 0 || dOutput < 0 || dCached < 0 || dReasoning < 0) {
-        dInput = cumTotal!.input;
-        dOutput = cumTotal!.output;
-        dCached = cumTotal!.cached;
-        dCacheWrite = cumTotal!.cacheWrite;
-        dReasoning = cumTotal!.reasoning;
-      } else if (dCacheWrite < 0) {
-        // Cache-write regressed on its own. It gets the same fresh-baseline
-        // treatment (a negative delta must never reach the clamps below), but
-        // deliberately does NOT rebase the other four: no build has ever been
-        // observed reporting this field non-zero, let alone monotonically, and
-        // letting an unproven bucket re-bill a whole session's input/output as
-        // one event is a much worse failure than under-attributing this one.
-        dCacheWrite = cumTotal!.cacheWrite;
-      }
-    }
-
-    // Keep the cumulative bookkeeping coherent either way so a later
-    // total-only event (or the next incremental read) deltas correctly.
-    if (cumTotal) {
-      totals.inputTokens = cumTotal.input;
-      totals.outputTokens = cumTotal.output;
-      totals.cachedInputTokens = cumTotal.cached;
-      totals.cacheWriteInputTokens = cumTotal.cacheWrite;
-      totals.reasoningTokens = cumTotal.reasoning;
-    } else {
-      totals.inputTokens += dInput;
-      totals.outputTokens += dOutput;
-      totals.cachedInputTokens += dCached;
-      totals.cacheWriteInputTokens += dCacheWrite;
-      totals.reasoningTokens += dReasoning;
-    }
-
-    // Seeded copy of the parent's ledger: bookkeeping above stays (the
-    // child's cumulative continues the parent's), but nothing is billed.
-    if (seedActive) continue;
-
-    if (dInput === 0 && dOutput === 0 && dCached === 0 && dCacheWrite === 0 && dReasoning === 0) {
-      continue;
-    }
-
-    const tsStr = isString(raw.timestamp) ? raw.timestamp : new Date().toISOString();
-    const tsMs = Date.parse(tsStr);
-    const timestamp = Number.isFinite(tsMs) ? tsMs : Date.now();
-
-    if (tsStr === lastTs) ixForTs += 1;
-    else {
-      lastTs = tsStr;
-      ixForTs = 0;
-    }
-
-    const eventModel = extractModel(raw);
-    if (eventModel) currentModel = eventModel;
-    const model = currentModel ?? (await resolveModel());
-
-    // Codex reports `input_tokens` INCLUSIVE of both `cached_input_tokens`
-    // and `cache_write_input_tokens` (openai/codex parses_cache_write_token_usage:
-    // input 100 = cached 40 + write 60). Normalize at the parse boundary so
-    // downstream cost math stays uniform:
-    //   inputTokens         := plain portion   (paid at full input rate)
-    //   cacheReadTokens     := cached portion  (paid at cache-read rate)
-    //   cacheCreationTokens := written portion (paid at cache-write rate)
-    // Clamp both at input to defend against out-of-order delta noise. The
-    // ChatGPT-backend rollouts seen so far carry the field as a literal 0,
-    // so cacheCreation stays 0 there — the dashboard renders that as "—".
-    const cappedCached = Math.min(dCached, dInput);
-    const cappedWrite = Math.min(dCacheWrite, Math.max(0, dInput - cappedCached));
-    const nonCachedInput = Math.max(0, dInput - cappedCached - cappedWrite);
-
-    events.push({
-      source: "codex",
-      sessionId,
-      agentId: null,
-      messageId: buildMessageId(sessionId, tsStr, ixForTs),
-      requestId: null,
-      timestamp,
-      model,
-      messageType: "assistant",
-      inputTokens: nonCachedInput,
-      outputTokens: dOutput,
-      cacheCreationTokens: cappedWrite,
-      cacheReadTokens: cappedCached,
-      reasoningTokens: dReasoning,
-    });
-  }
-
   return {
-    events,
-    newOffset,
+    events: st.events,
+    newOffset: scan.newOffset,
     sessionTotals: totals,
-    ...(currentModel !== null ? { lastModel: currentModel } : {}),
-    oversizeSkipped,
-    replayedSkipped,
+    ...(st.currentModel !== null ? { lastModel: st.currentModel } : {}),
+    oversizeSkipped: scan.oversizeSkipped,
+    replayedSkipped: st.replayedSkipped,
   };
 }

@@ -1,3 +1,5 @@
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+
 /**
  * Bounded, newline-aligned line reads for the JSONL session parsers.
  *
@@ -8,10 +10,10 @@
  * bypasses the parsers' try/catch — so a single oversized file crashes the
  * process on every read and no usage is ever extracted.
  *
- * `readNewlineLines` reads the remainder in capped byte windows and yields one
- * decoded line at a time, never holding more than `MAX_READ_BYTES` of bytes
- * (plus one line) at once, while still consuming the whole file in a single
- * pass so callers that skip unchanged files by mtime keep working.
+ * The readers here take the remainder in capped byte windows and never hold
+ * more than `MAX_READ_BYTES` of bytes (plus one line) at once, while still
+ * consuming the whole file in a single pass so callers that skip unchanged
+ * files by mtime keep working.
  */
 
 /** ASCII line feed. A 0x0A byte never occurs inside a multi-byte UTF-8
@@ -30,6 +32,125 @@ const decoder = new TextDecoder();
  */
 export const MAX_READ_BYTES = 64 * 1024 * 1024;
 
+/** Bytes read at once. 1 MB keeps syscalls low; grows up to the longest line kept. */
+const WINDOW_BYTES = 1024 * 1024;
+/** Largest grown buffer retained in `spare` across files so multi-MB lines don't reallocate per file. */
+const MAX_SPARE_BYTES = 4 * 1024 * 1024;
+
+/** A reusable buffer for the next read, instead of allocating per file. */
+let spare: Buffer | undefined;
+
+function takeSpare(): Buffer {
+  const buffer = spare ?? Buffer.allocUnsafe(WINDOW_BYTES);
+  spare = undefined;
+  return buffer;
+}
+
+export interface ScanFileResult {
+  newOffset: number;
+  oversizeSkipped: number;
+  /** True when the file was missing or `byteOffset >= fileSize` before reading any bytes. */
+  eofAtStart: boolean;
+}
+
+/**
+ * Synchronous, zero-allocation line scanner over a file starting at `byteOffset`.
+ *
+ * Calls `onLine(buf, start, end)` for every non-empty newline-terminated line whose byte
+ * length is at most `maxLineBytes` (excluding `\n`). Returning `false` stops scanning early.
+ * Reuses a single module-level buffer so small incremental reads do zero buffer allocations
+ * and zero `stat` syscalls when unread bytes are present.
+ */
+export function scanFileLines(
+  path: string,
+  byteOffset: number,
+  onLine: (buf: Buffer, start: number, end: number) => unknown,
+  maxLineBytes: number = MAX_READ_BYTES,
+  stopOffset: number = Number.POSITIVE_INFINITY,
+): ScanFileResult {
+  if (!(maxLineBytes > 0)) {
+    throw new RangeError(`maxBytes must be a positive number, got ${maxLineBytes}`);
+  }
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { newOffset: 0, oversizeSkipped: 0, eofAtStart: true };
+    }
+    throw err;
+  }
+  let buffer = takeSpare();
+  const maxBuf = maxLineBytes + 1;
+  let held = 0;
+  let next = byteOffset;
+  let newOffset = byteOffset;
+  let oversizeSkipped = 0;
+  let discardStart = -1;
+  let readAny = false;
+
+  try {
+    while (next < stopOffset) {
+      const cap = buffer.length - held;
+      const want = stopOffset === Number.POSITIVE_INFINITY ? cap : Math.min(cap, stopOffset - next);
+      if (want <= 0) break;
+      const count = readSync(fd, buffer, held, want, next);
+      if (count === 0) {
+        if (!readAny) {
+          const totalSize = fstatSync(fd).size;
+          if (byteOffset >= totalSize) {
+            return { newOffset: totalSize, oversizeSkipped: 0, eofAtStart: true };
+          }
+        }
+        break;
+      }
+      readAny = true;
+      next += count;
+      held += count;
+
+      const offset = next - held;
+      const view = held === buffer.length ? buffer : buffer.subarray(0, held);
+      let start = 0;
+      for (let nl = view.indexOf(NEWLINE); nl !== -1; nl = view.indexOf(NEWLINE, start)) {
+        const lineEndOffset = offset + nl + 1;
+        if (discardStart !== -1) {
+          oversizeSkipped++;
+          discardStart = -1;
+        } else if (nl - start > maxLineBytes) {
+          oversizeSkipped++;
+        } else if (nl > start) {
+          if (onLine(buffer, start, nl) === false) {
+            return { newOffset: lineEndOffset, oversizeSkipped, eofAtStart: false };
+          }
+        }
+        start = nl + 1;
+      }
+      if (start > 0) newOffset = offset + start;
+
+      if (discardStart !== -1) {
+        held = 0;
+      } else {
+        const rem = held - start;
+        if (rem > 0 && start > 0) buffer.copyWithin(0, start, held);
+        held = rem;
+        if (held > maxLineBytes) {
+          discardStart = next - held;
+          held = 0;
+        } else if (held === buffer.length) {
+          const larger = Buffer.allocUnsafe(Math.min(held * 2, maxBuf));
+          buffer.copy(larger);
+          buffer = larger;
+        }
+      }
+    }
+  } finally {
+    closeSync(fd);
+    if (buffer.length >= WINDOW_BYTES && buffer.length <= MAX_SPARE_BYTES) spare = buffer;
+  }
+
+  return { newOffset, oversizeSkipped, eofAtStart: false };
+}
+
 /**
  * One unit of progress from `readNewlineLines`. A discriminated union so an
  * oversized-record drop is an explicit, visible state — never silently folded
@@ -46,10 +167,10 @@ export type LineRead =
   | { kind: "oversize"; bytes: number; newOffset: number };
 
 /**
- * Yield the lines of `file` starting at `byteOffset`, reading at most
- * `maxBytes` of raw bytes per window. The caller advances its saved offset to
- * the latest `newOffset` (including for `advance`/`oversize` reads, so progress
- * is never lost).
+ * Yield the lines of `file` starting at `byteOffset`, holding at most `maxBytes`
+ * of raw bytes at once. The caller advances its saved offset to the latest
+ * `newOffset` (including for `advance`/`oversize` reads, so progress is never
+ * lost).
  *
  * A trailing line with no terminator (a file still being written) is left
  * unconsumed for the next read. A single record longer than `maxBytes` can't be
@@ -65,55 +186,59 @@ export async function* readNewlineLines(
   if (!(maxBytes > 0)) {
     throw new RangeError(`maxBytes must be a positive number, got ${maxBytes}`);
   }
-
   const totalSize = file.size;
-  let offset = byteOffset;
-  // Byte offset where an over-window record began, or -1 when not discarding.
+  // One byte past `maxBytes`, so a record whose content is exactly `maxBytes`
+  // long still has its terminating newline in the buffer (records up to
+  // `maxBytes` are kept; only longer ones are discarded).
+  const largest = Math.min(maxBytes + 1, totalSize - byteOffset);
+  if (!(largest > 0)) return;
+  let buffer = largest >= WINDOW_BYTES ? takeSpare() : Buffer.allocUnsafe(largest);
+  let held = 0;
+  let next = byteOffset;
   let discardStart = -1;
 
-  while (offset < totalSize) {
-    // Read one byte past `maxBytes` so a record whose content is exactly
-    // `maxBytes` long still has its terminating newline inside the window
-    // (records up to `maxBytes` are kept; only longer ones are discarded).
-    const end = Math.min(totalSize, offset + maxBytes + 1);
-    const bytes = await file.slice(offset, end).bytes();
+  try {
+    while (next < totalSize) {
+      const want = Math.min(buffer.length - held, totalSize - next);
+      const bytes = await file.slice(next, next + want).bytes();
+      if (bytes.length === 0) return;
+      buffer.set(bytes, held);
+      next += bytes.length;
+      held += bytes.length;
 
-    const lastNewline = bytes.lastIndexOf(NEWLINE);
-    if (lastNewline === -1) {
-      // No line boundary in this window. At EOF it's an unterminated tail —
-      // leave it (and do not commit an offset inside it) so the whole record
-      // is re-read once it's complete. Otherwise a single record is longer than
-      // the window: skip its bytes without committing and stay in discard mode
-      // so its continuation isn't mistaken for a new line. The offset only
-      // moves forward once that record's terminating newline is found below.
-      if (end >= totalSize) return;
-      if (discardStart === -1) discardStart = offset;
-      offset = end;
-      continue;
-    }
-
-    let start = 0;
-    let nl = bytes.indexOf(NEWLINE);
-    while (nl !== -1) {
-      const lineEnd = offset + nl + 1;
-      if (discardStart !== -1) {
-        // This newline closes the oversized record we were discarding. Report
-        // the drop so the caller can surface the lost usage.
-        yield { kind: "oversize", bytes: lineEnd - discardStart, newOffset: lineEnd };
-        discardStart = -1;
-      } else if (nl > start) {
-        // Decode exactly one line's bytes — a clean range between newlines, so
-        // it is always whole UTF-8.
-        yield { kind: "line", text: decoder.decode(bytes.subarray(start, nl)), newOffset: lineEnd };
+      const window = buffer.subarray(0, held);
+      const offset = next - held;
+      let start = 0;
+      for (let nl = window.indexOf(NEWLINE); nl !== -1; nl = window.indexOf(NEWLINE, start)) {
+        const newOffset = offset + nl + 1;
+        if (discardStart !== -1) {
+          yield { kind: "oversize", bytes: newOffset - discardStart, newOffset };
+          discardStart = -1;
+        } else if (nl - start > maxBytes) {
+          yield { kind: "oversize", bytes: nl - start + 1, newOffset };
+        } else if (nl > start) {
+          yield { kind: "line", text: decoder.decode(window.subarray(start, nl)), newOffset };
+        }
+        start = nl + 1;
       }
-      start = nl + 1;
-      if (start > lastNewline) break;
-      nl = bytes.indexOf(NEWLINE, start);
-    }
+      if (start > 0) yield { kind: "advance", newOffset: offset + start };
 
-    // Advance past the last complete line; any partial tail is re-read next
-    // window. The marker syncs the offset even if the final lines were blank.
-    offset += lastNewline + 1;
-    yield { kind: "advance", newOffset: offset };
+      if (discardStart !== -1) {
+        held = 0;
+      } else {
+        buffer.copyWithin(0, start, held);
+        held -= start;
+        if (held > maxBytes) {
+          discardStart = next - held;
+          held = 0;
+        } else if (held === buffer.length) {
+          const larger = Buffer.allocUnsafe(Math.min(held * 2, largest));
+          buffer.copy(larger);
+          buffer = larger;
+        }
+      }
+    }
+  } finally {
+    if (buffer.length >= WINDOW_BYTES && buffer.length <= MAX_SPARE_BYTES) spare = buffer;
   }
 }

@@ -7,5 +7,5 @@ export * from "./cursor-jsonl.ts";
 export * from "./cursor-local.ts";
 export * from "./opencode.ts";
 export * from "./paths.ts";
-export * from "./read-slice.ts";
+export { type LineRead, MAX_READ_BYTES, readNewlineLines } from "./read-slice.ts";
 export * from "./types.ts";

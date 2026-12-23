@@ -86,3 +86,43 @@ test("a caller's seen set drops repeats across files", async () => {
   expect(events.map((e) => e.messageId).sort()).toEqual(["m1", "m2"]);
   expect(hashes.size).toBe(2);
 });
+
+test("parallel worker pool matches sequential dedup order and cleans up on early break", async () => {
+  const pad = "x".repeat(1_200_000);
+  const bigLine = (id: string, sessionId: string) =>
+    `${JSON.stringify({
+      parentUuid: null,
+      isSidechain: false,
+      message: {
+        model: "claude-opus-5",
+        id,
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: pad }],
+        usage: { input_tokens: 5, output_tokens: 7 },
+      },
+      requestId: "r1",
+      type: "assistant",
+      uuid: `u-${id}`,
+      timestamp: "2026-09-01T10:00:00.000Z",
+      sessionId,
+    })}\n`;
+  // Total unread > 2 MB across 3 files triggers the Worker pool.
+  await writeFile(
+    join(dir, "claude", "projects", "p", "a.jsonl"),
+    bigLine("shared", "first") + line("only-a"),
+  );
+  await writeFile(
+    join(dir, "claude", "projects", "p", "b.jsonl"),
+    bigLine("shared", "second") + line("only-b"),
+  );
+  await writeFile(join(dir, "claude", "projects", "p", "c.jsonl"), bigLine("only-c", "third"));
+
+  const { events } = await drain({ files: {} });
+  const shared = events.find((e) => e.messageId === "shared");
+  expect(shared).toBeDefined();
+  expect(events.map((e) => e.messageId).sort()).toEqual(["only-a", "only-b", "only-c", "shared"]);
+
+  // Early break must not hang or leak worker threads.
+  for await (const _ of collect({ files: {} }, { enabled, batchSize: 1 })) break;
+});

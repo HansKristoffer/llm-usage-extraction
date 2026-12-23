@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3](https://github.com/HansKristoffer/llm-usage-extraction/compare/v0.5.2...v0.5.3) (2026-12-23)
+
+
+### Performance Improvements
+
+* cut JSONL log parsing time 6-20x with byte fast paths and worker pool ([#16](https://github.com/HansKristoffer/llm-usage-extraction/issues/16)) ([bc74edb](https://github.com/HansKristoffer/llm-usage-extraction/commit/bc74edb88089ad80ec06a14265530f1291126057))
+
 ## [0.5.2](https://github.com/HansKristoffer/llm-usage-extraction/compare/v0.5.1...v0.5.2) (2026-11-26)
 
 
